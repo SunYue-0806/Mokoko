@@ -1,0 +1,27 @@
+# Python 字节码与构建产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 工具缓存
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDE / 系统文件
+.idea/
+.vscode/
+.DS_Store
+
+# 运行时产物
+logs/
+.mokoko/
+*.log

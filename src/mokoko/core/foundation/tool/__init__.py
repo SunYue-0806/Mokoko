@@ -41,6 +41,7 @@ from mokoko.core.foundation.tool.tool import (
     render_tool_output,
 )
 from mokoko.core.foundation.tool.models import (
+    InterruptRequest,
     McpToolInfo,
     ToolCall,
     ToolCard,
@@ -55,6 +56,19 @@ from mokoko.core.foundation.tool.models import (
 from mokoko.core.foundation.tool.tool_executor import ToolExecutor
 from mokoko.core.foundation.tool.function import LocalFunction
 from mokoko.core.foundation.tool.tool_hook import ToolHook
+from mokoko.core.foundation.tool.tool_interrupt import ToolInterrupt
+from mokoko.core.foundation.tool.tool_auto_confirm import (
+    AUTO_CONFIRM_KEY,
+    forget_tools,
+    is_tool_remembered,
+    remember_tool,
+)
+from mokoko.core.foundation.tool.tool_grants import (
+    TOOL_GRANT_KEY,
+    consume_tool_grant,
+    grant_tool_calls,
+    pending_grants,
+)
 from mokoko.core.foundation.tool.tool_registry import ToolRegistry
 from mokoko.core.foundation.tool.tool_decorator import tool
 
@@ -86,4 +100,17 @@ __all__ = [
     "ToolCall",
     "ToolResult",
     "ToolExecutor",
+    # 中断（HITL）
+    "ToolInterrupt",
+    "InterruptRequest",
+    # 恢复时的一次性通行证
+    "TOOL_GRANT_KEY",
+    "grant_tool_calls",
+    "consume_tool_grant",
+    "pending_grants",
+    # 会话级"以后别再问"
+    "AUTO_CONFIRM_KEY",
+    "is_tool_remembered",
+    "remember_tool",
+    "forget_tools",
 ]

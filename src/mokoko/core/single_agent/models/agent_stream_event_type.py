@@ -11,6 +11,7 @@ class AgentStreamEventType:
     LLM_REASONING = "llm.reasoning"
     TOOL_START = "tool.start"
     TOOL_RESULT = "tool.result"
+    INTERRUPT = "interrupt"
     FINAL = "final"
     ERROR = "error"
 

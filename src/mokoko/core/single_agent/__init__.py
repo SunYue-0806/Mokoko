@@ -4,6 +4,11 @@ from mokoko.core.single_agent.react_agent import (
     ReActAgent,
     AgentResult,
 )
+from mokoko.core.single_agent.interrupt import (
+    INTERRUPTION_KEY,
+    InterruptAnswer,
+    InterruptionState,
+)
 from mokoko.core.single_agent.models import AgentStreamEvent, AgentStreamEventType
 
 __all__ = [
@@ -13,4 +18,8 @@ __all__ = [
     "DEFAULT_MAX_STEPS",
     "AgentStreamEvent",
     "AgentStreamEventType",
+    # 中断现场（HITL）
+    "InterruptionState",
+    "InterruptAnswer",
+    "INTERRUPTION_KEY",
 ]

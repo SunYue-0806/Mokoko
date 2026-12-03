@@ -6,8 +6,15 @@ from __future__ import annotations
 import inspect
 from typing import Any, Awaitable, Callable, Optional, Union
 
+from mokoko.core.foundation.tool.models import InterruptRequest, ToolHookContext
+from mokoko.core.foundation.tool.tool_auto_confirm import (
+    AUTO_CONFIRM_KEY,
+    is_tool_remembered,
+    remember_tool,
+)
+from mokoko.core.foundation.tool.tool_grants import consume_tool_grant
 from mokoko.core.foundation.tool.tool_hook import ToolHook
-from mokoko.core.foundation.tool.models import ToolHookContext
+from mokoko.core.foundation.tool.tool_interrupt import ToolInterrupt
 from mokoko.harness.security.permission.models import (
     ApprovalRequest,
     ApprovalResponse,
@@ -15,7 +22,7 @@ from mokoko.harness.security.permission.models import (
 )
 from mokoko.harness.security.permission.permission_engine import PermissionEngine
 
-PERMISSION_AUTO_CONFIRM_KEY = "permission_auto_confirm"
+PERMISSION_AUTO_CONFIRM_KEY = AUTO_CONFIRM_KEY
 
 ApprovalHandler = Callable[
     [ApprovalRequest],
@@ -28,8 +35,10 @@ class ToolPermissionHook(ToolHook):
 
     - ALLOW：直接执行；
     - DENY：拒绝，不执行；
-    - ASK：先查 Session auto-confirm，再调用 ``approval_handler``；
-      没有审批回调时按拒绝处理（fail closed）。
+    - ASK：先查 Session auto-confirm、再查一次性通行证（resume 时发放）；
+      仍需要确认时按 ``interrupt_on_ask`` 二选一：
+      - ``False``（默认）：调用 ``approval_handler``，没有回调就拒绝（fail closed）；
+      - ``True``：抛 ``ToolInterrupt`` 暂停整个循环，等 ``resume()`` 再继续。
     """
 
     def __init__(
@@ -39,11 +48,13 @@ class ToolPermissionHook(ToolHook):
             *,
             auto_confirm_key: str = PERMISSION_AUTO_CONFIRM_KEY,
             enable_session_remember: bool = True,
+            interrupt_on_ask: bool = False,
     ):
         self.engine = engine
         self.approval_handler = approval_handler
         self.auto_confirm_key = auto_confirm_key
         self.enable_session_remember = enable_session_remember
+        self.interrupt_on_ask = interrupt_on_ask
 
     async def before_tool_call(self, ctx: ToolHookContext) -> bool:
         result = self.engine.check(ctx.tool_name, ctx.arguments)
@@ -57,6 +68,22 @@ class ToolPermissionHook(ToolHook):
 
         if self._is_auto_confirmed(ctx):
             return True
+
+        # resume() 已经批准过一次：通行证只对这一个 tool_call 有效。
+        if consume_tool_grant(
+                getattr(ctx, "session", None),
+                getattr(ctx.tool_call, "id", ""),
+        ):
+            return True
+
+        if self.interrupt_on_ask:
+            # 暂停而不是拒绝：带上足够信息，让宿主决定批准还是拒绝。
+            raise ToolInterrupt([InterruptRequest(
+                tool_call_id=getattr(ctx.tool_call, "id", "") or "",
+                tool_name=ctx.tool_name,
+                arguments=dict(ctx.arguments),
+                reason=result.reason or "该工具调用需要用户确认",
+            )])
 
         if self.approval_handler is None:
             ctx.deny(
@@ -105,20 +132,14 @@ class ToolPermissionHook(ToolHook):
         return getter() if callable(getter) else None
 
     def _is_auto_confirmed(self, ctx: ToolHookContext) -> bool:
-        session = getattr(ctx, "session", None)
-        if session is None:
-            return False
-        state = session.get_state(self.auto_confirm_key) or {}
-        return isinstance(state, dict) and bool(state.get(ctx.tool_name))
+        return is_tool_remembered(
+            getattr(ctx, "session", None), ctx.tool_name, self.auto_confirm_key,
+        )
 
     def _remember(self, ctx: ToolHookContext) -> None:
-        session = getattr(ctx, "session", None)
-        if session is None:
-            return
-        state = session.get_state(self.auto_confirm_key) or {}
-        state = dict(state) if isinstance(state, dict) else {}
-        state[ctx.tool_name] = True
-        session.update_state({self.auto_confirm_key: state})
+        remember_tool(
+            getattr(ctx, "session", None), ctx.tool_name, self.auto_confirm_key,
+        )
 
 
 __all__ = [

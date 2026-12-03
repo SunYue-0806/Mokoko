@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 """工具定义类。"""
 
+from mokoko.core.foundation.tool.models.interrupt_request import InterruptRequest
 from mokoko.core.foundation.tool.models.mcp_tool_info import McpToolInfo
 from mokoko.core.foundation.tool.models.tool_call import ToolCall
 from mokoko.core.foundation.tool.models.tool_card import ToolCard
@@ -23,4 +24,5 @@ __all__ = [
     "ToolTimeoutResult",
     "McpToolInfo",
     "ToolHookContext",
+    "InterruptRequest",
 ]

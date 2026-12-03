@@ -10,7 +10,7 @@ src/mokoko/
 ├── core/foundation/llm/      消息、模型抽象、OpenAI 兼容客户端
 ├── core/context_engine/      窗口、处理器、压缩、offload、用量
 ├── core/session/             多轮消息、状态、checkpointer
-├── core/single_agent/        ReActAgent + 流式事件
+├── core/single_agent/        ReActAgent + 流式事件 + 中断恢复 + trace
 ├── harness/security/permission/  权限策略、审批、权限 Hook
 └── harness/tools/            文件、命令行、web 工具
 tests/                        标准库 unittest 测试
@@ -27,14 +27,33 @@ examples/                     可运行示例
 ## 命令行交互
 
 ```bash
-# 默认只读：文件读取 + web fetch
-.venv/bin/python src/main.py
+# 装好的命令（uv sync 后可用）
+.venv/bin/mokoko
 
+# 不装也能跑
+.venv/bin/python -m mokoko.cli
+
+# 兼容旧入口（内部转发到 mokoko.cli:main）
+.venv/bin/python src/main.py
+```
+
+常用参数：
+
+```bash
 # 调试模式：详细日志 + 异常栈
-.venv/bin/python src/main.py --debug
+.venv/bin/mokoko --debug
 
 # 显式开放写文件和 shell（谨慎使用）
-.venv/bin/python src/main.py --allow-write
+.venv/bin/mokoko --allow-write
+
+# 审批模式：写文件和命令执行前先问你（y / n / a，a 表示以后都允许）
+.venv/bin/mokoko --hitl
+
+# 不需要 API key，跑一次完整的审批流程演示后退出
+.venv/bin/mokoko --demo --workspace /tmp/mokoko-demo
+
+# 指定工作目录 / 模型 / 步数
+.venv/bin/mokoko --workspace ~/repo --model deepseek-chat --max-steps 12
 ```
 
 启动时会创建 `ReActAgent` 和 Session，进入交互模式：
@@ -139,6 +158,55 @@ agent = ReActAgent(
 
 审批通过后可以只在当前 Session 记住；没有审批回调时 ASK 工具会按拒绝处理。
 
+### 中断与恢复（HITL）
+
+`ToolPermissionHook(interrupt_on_ask=True)` 把 ASK 从「当场问」换成「暂停」：
+`run()` 返回 `stop_reason="interrupted"`，现场写进 `session.state`，
+之后用 `resume()` 批准/拒绝再继续跑。
+
+```python
+from mokoko.core.session import JsonFileCheckpointer
+from mokoko.core.single_agent import InterruptAnswer
+
+hook = ToolPermissionHook(engine, interrupt_on_ask=True)
+agent = ReActAgent(model, registry, tool_hooks=[hook])
+session = create_agent_session(checkpointer=JsonFileCheckpointer(".sessions"))
+
+result = asyncio.run(agent.run("改一下 README", session=session))
+if result.stop_reason == "interrupted":
+    request = result.interrupt.requests[0]
+    print(request.tool_name, request.arguments)
+
+    final = asyncio.run(agent.resume(session, [InterruptAnswer(
+        tool_call_id=request.tool_call_id,
+        approved=True,
+        remember=False,      # True：以后同名工具不再问
+    )]))
+    print(final.answer)
+```
+
+规则：
+
+- 批准 → 发一张一次性通行证（绑定 `tool_call_id`）后真正执行；
+- 拒绝 → 不执行，feedback 作为 `ToolMessage` 回给模型；
+- 没给答案 → 按拒绝处理（fail closed）；
+- 有未恢复的中断时再 `run()` → `RuntimeError`（避免把非法消息序列发给模型）。
+
+`interrupt_on_ask` 默认 `False`，旧行为（ASK 直接拒绝）保持不变。
+
+最快的触发方式（脚本化模型，不需要 API key）：
+
+```bash
+.venv/bin/mokoko --demo --workspace /tmp/mokoko-demo
+```
+
+跨进程演示（进程 A 中断退出，进程 B 恢复）：
+
+```bash
+.venv/bin/python examples/resume_demo.py --workspace /tmp/hitl-demo
+.venv/bin/python examples/resume_demo.py --workspace /tmp/hitl-demo --resume
+```
+
 环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`。
 
 会话持久化：
@@ -154,9 +222,47 @@ session = checkpointer.load(result.session_id)   # 从快照继续
 
 上下文溢出时会自动压缩窗口并重试一次；Session 消息和 state 会随 checkpointer 保存（Context 池状态需要显式调用 `save_contexts()`）。
 
+## 观测与成本
+
+每次运行有一个 `run_id`，`AgentResult.usage` 汇总 token 和调用次数：
+
+```python
+result = asyncio.run(agent.run("看一下 README.md"))
+print(result.run_id)            # '840801f899e3'
+print(result.usage.to_dict())
+# {'prompt_tokens': 2142, 'completion_tokens': 93, 'total_tokens': 2235,
+#  'llm_calls': 1, 'tool_calls': 1, 'failed_tool_calls': 0,
+#  'tool_failure_rate': 0.0, 'steps': 2, 'elapsed_seconds': 1.2}
+```
+
+`run_id` 会存进中断现场，`resume()` 默认沿用，所以一次任务跨进程的 trace 能拼在一起。
+
+事件分两类：
+
+| 类别 | 事件 | 用途 |
+| --- | --- | --- |
+| `output` | `llm.delta` / `final` / `interrupt` / `error` / `resume.result` | 给用户看 |
+| `trace` | `llm.reasoning` / `tool.start` / `tool.result` | 给排查与评测看 |
+
+把事件写成 JSONL（每行带 `ts` / `run_id` / `category`）：
+
+```bash
+.venv/bin/mokoko --trace .mokoko/trace.jsonl
+```
+
+程序里直接用：
+
+```python
+from mokoko.core.single_agent.trace import JsonlTraceWriter
+
+with JsonlTraceWriter("trace.jsonl", run_id="r1") as writer:
+    async for event in agent.stream("看一下 README.md", run_id="r1"):
+        writer.write(event)
+```
+
 ## 测试
 
-目前 108 个测试，使用标准库 `unittest`，不额外依赖 pytest：
+目前 155 个测试，使用标准库 `unittest`，不额外依赖 pytest：
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v

@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from mokoko.core.foundation.tool.models import ToolCall, ToolHookContext, ToolResult
 from mokoko.core.foundation.tool.tool import Tool
 from mokoko.core.foundation.tool.tool_hook import ToolHook
+from mokoko.core.foundation.tool.tool_interrupt import ToolInterrupt
 from mokoko.core.foundation.tool.tool_registry import ToolRegistry
 
 DEFAULT_TIMEOUT = 300.0
@@ -167,7 +168,7 @@ class ToolExecutor:
                 if batch:
                     await self._run_parallel_batch(batch, results, session)
                     batch.clear()
-                results[index] = await self._run_one(call, tool, session=session)
+                results[index] = await self._run_single_tool(call, tool, session=session)
 
         if batch:
             await self._run_parallel_batch(batch, results, session)
@@ -197,7 +198,7 @@ class ToolExecutor:
         tool = self.registry.get(value.name)
         if tool is None:
             return self._unknown(value)
-        return await self._run_one(value, tool, session=session)
+        return await self._run_single_tool(value, tool, session=session)
 
     async def _run_parallel_batch(
             self,
@@ -216,7 +217,7 @@ class ToolExecutor:
             lane_results: List[Tuple[int, ToolResult]] = []
             for position in positions:
                 index, call, tool = batch[position]
-                lane_results.append((index, await self._run_one(call, tool, session=session)))
+                lane_results.append((index, await self._run_single_tool(call, tool, session=session)))
             return lane_results
 
         lane_results = await asyncio.gather(
@@ -238,7 +239,7 @@ class ToolExecutor:
         )
         return f"file:{normalized}"
 
-    async def _run_one(self, call: ToolCall, tool: Tool, session: Any = None) -> ToolResult:
+    async def _run_single_tool(self, call: ToolCall, tool: Tool, session: Any = None) -> ToolResult:
         """带 Hook 的单次调用：before → 执行/重试 → after。"""
         hook_context = ToolHookContext(
             tool_call=call,
@@ -250,6 +251,9 @@ class ToolExecutor:
         for hook in self._hooks:
             try:
                 allowed = await hook.before_tool_call(hook_context)
+            except ToolInterrupt:
+                # 中断是控制流，不是失败：必须原样穿透到 Agent。
+                raise
             except Exception as exc:
                 message = f"工具 Hook 执行失败：{exc}"
                 return ToolResult(
@@ -315,6 +319,9 @@ class ToolExecutor:
                     elapsed=time.monotonic() - started,
                 )
             except asyncio.CancelledError:
+                raise
+            except ToolInterrupt:
+                # 工具自己也可以主动要求人工确认（例如危险命令）。
                 raise
             except asyncio.TimeoutError:
                 last_error = f"工具执行超时（{timeout:g} 秒）"

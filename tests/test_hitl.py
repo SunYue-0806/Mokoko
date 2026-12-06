@@ -3,7 +3,6 @@
 
 import contextlib
 import io
-import os
 import subprocess
 import sys
 import tempfile
@@ -119,33 +118,6 @@ class TestCliApproval(unittest.TestCase):
         self.assertEqual(engine.check("write_file").decision, PermissionDecision.ASK)
         self.assertEqual(engine.check("bash").decision, PermissionDecision.ASK)
         self.assertEqual(engine.check("read_file").decision, PermissionDecision.ALLOW)
-
-
-class TestDemoMode(unittest.TestCase):
-    def _run_demo(self, workspace, choice):
-        with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch("builtins.input", return_value=choice), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.main(["--demo", "--workspace", workspace])
-        return out.getvalue()
-
-    def test_demo_approve_writes_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = self._run_demo(tmp, "y")
-
-            self.assertIn("stop_reason=final", output)
-            self.assertIn("[审批]", output)
-            self.assertEqual(
-                (Path(tmp) / cli.DEMO_FILE).read_text(encoding="utf-8"),
-                "hello from demo",
-            )
-
-    def test_demo_deny_skips_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = self._run_demo(tmp, "n")
-
-            self.assertIn("没有写文件", output)
-            self.assertFalse((Path(tmp) / cli.DEMO_FILE).exists())
 
 
 class TestCrossProcessResume(unittest.TestCase):

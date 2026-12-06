@@ -4,6 +4,7 @@ from mokoko.core.single_agent.react_agent import (
     ReActAgent,
     AgentResult,
 )
+from mokoko.core.single_agent.control import RunControl
 from mokoko.core.single_agent.interrupt import (
     INTERRUPTION_KEY,
     InterruptAnswer,
@@ -22,4 +23,6 @@ __all__ = [
     "InterruptionState",
     "InterruptAnswer",
     "INTERRUPTION_KEY",
+    # 运行控制
+    "RunControl",
 ]

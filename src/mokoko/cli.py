@@ -37,12 +37,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from mokoko.core.context_engine import ContextEngine, ContextEngineConfig
-from mokoko.core.foundation.llm import (
-    AssistantMessage,
-    OpenAICompatibleModel,
-    ScriptedModel,
-    ToolCall,
-)
+from mokoko.core.foundation.llm import OpenAICompatibleModel
 from mokoko.core.foundation.tool import ToolRegistry
 from mokoko.harness.security.permission import (
     PermissionDecision,
@@ -50,7 +45,13 @@ from mokoko.harness.security.permission import (
     PermissionHook,
     ToolPermissionHook,
 )
-from mokoko.core.session import InMemoryCheckpointer, Session, create_agent_session
+from mokoko.core.runner import AgentRunner
+from mokoko.core.session import (
+    Checkpointer,
+    InMemoryCheckpointer,
+    JsonFileCheckpointer,
+    Session,
+)
 from mokoko.core.single_agent.trace import JsonlTraceWriter
 from mokoko.core.single_agent import (
     AgentStreamEvent,
@@ -71,9 +72,6 @@ DEFAULT_MAX_STEPS = 8
 logger = logging.getLogger("mokoko.cli")
 
 
-# ---------------------------------------------------------------------------
-# 配置
-# ---------------------------------------------------------------------------
 def _read_dsh_refs() -> Dict[str, str]:
     """从 ~/.dsh/.credentials.yaml 的 refs 段读取引用。
 
@@ -140,9 +138,6 @@ def resolve_model_settings(
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
-# ---------------------------------------------------------------------------
-# Agent
-# ---------------------------------------------------------------------------
 def build_agent(
         settings: Dict[str, str],
         workspace: Path,
@@ -150,6 +145,7 @@ def build_agent(
         allow_write: bool = False,
         hitl: bool = False,
         max_steps: int = DEFAULT_MAX_STEPS,
+        checkpointer: Optional[Checkpointer] = None,
 ) -> ReActAgent:
     registry = ToolRegistry()
     for tool in create_read_only_tools(base_dir=workspace):
@@ -194,7 +190,7 @@ def build_agent(
     return ReActAgent(
         model,
         registry,
-        checkpointer=InMemoryCheckpointer(),
+        checkpointer=checkpointer or InMemoryCheckpointer(),
         tool_hooks=tool_hooks,
         max_steps=max_steps,
         context_engine=ContextEngine(ContextEngineConfig(
@@ -211,88 +207,23 @@ def build_agent(
     )
 
 
-DEMO_FILE = "demo-hello.txt"
+def make_checkpointer(store: Optional[Path]) -> Checkpointer:
+    """--store 给了目录就落盘，否则只在内存里留一个进程的生命周期。"""
+    if store is None:
+        return InMemoryCheckpointer()
+    return JsonFileCheckpointer(store)
 
 
-def build_demo_agent(workspace: Path) -> ReActAgent:
-    """审批流程演示：脚本化模型固定发起一次 write_file。
-
-    不联网、不需要 API key，用来稳定地触发"中断 → 审批 → 恢复"整条链路。
-    """
-    call = ToolCall(
-        id="call_demo_1",
-        name="write_file",
-        arguments={"file_path": DEMO_FILE, "content": "hello from demo"},
-    )
-    registry = ToolRegistry()
-    registry.register_all(*create_write_tools(base_dir=workspace))
-    hook = ToolPermissionHook(
-        PermissionEngine({
-            "write_file": PermissionDecision.ASK,
-            "edit_file": PermissionDecision.ASK,
-        }),
-        interrupt_on_ask=True,
-    )
-    return ReActAgent(
-        ScriptedModel([
-            AssistantMessage(tool_calls=[call]),
-            _demo_final,
-        ]),
-        registry,
-        tool_hooks=[hook],
-    )
+def open_session(runner: AgentRunner, session_id: Optional[str]) -> Session:
+    """--session 给了 id 就从快照恢复，否则新建一个。"""
+    if not session_id:
+        return runner.create_session()
+    session = runner.load_session(session_id)
+    if session is None:
+        raise RuntimeError(f"找不到会话 {session_id}，检查 --store 指到的是不是同一个目录")
+    return session
 
 
-def _demo_final(messages, tools) -> AssistantMessage:
-    """根据工具结果生成最终回答，批准和拒绝都能给出符合事实的文案。"""
-    tool_messages = [message for message in messages if message.role == "tool"]
-    if tool_messages and "已写入" in tool_messages[-1].content:
-        return AssistantMessage(content=f"已写入 {DEMO_FILE}")
-    return AssistantMessage(content="已收到工具结果：按你的决定没有写文件")
-
-
-def run_demo(workspace: Path) -> None:
-    """同步入口：跑一次完整的审批演示。"""
-    print("Mokoko 审批流程演示（脚本化模型，不需要 API key）")
-    print(f"  workspace: {workspace}")
-    asyncio.run(_demo_flow(workspace))
-
-
-async def _demo_flow(workspace: Path) -> None:
-    agent = build_demo_agent(workspace)
-    session = create_agent_session(checkpointer=agent.checkpointer)
-    target = workspace / DEMO_FILE
-
-    print(f"  session:   {session.get_session_id()}")
-    print(f"\n[1] 模型请求 write_file({DEMO_FILE})，权限是 ASK")
-    result = await agent.run("写一个演示文件", session=session)
-    if result.stop_reason != "interrupted":
-        print(f"    预期 interrupted，实际 {result.stop_reason}")
-        return
-    for request in result.interrupt.requests:
-        print(f"    暂停：{request.tool_name}({request.arguments})")
-    print(f"    run() -> stop_reason={result.stop_reason}, steps={result.steps}")
-    print(f"    此刻文件存在吗：{target.exists()}")
-
-    print("\n[2] 人工审批（y=批准 / n=拒绝 / a=以后都允许）")
-    answers = await _ask_approvals([
-        request.to_dict() for request in result.interrupt.requests
-    ])
-
-    print("\n[3] resume() 从第 "
-          f"{result.interrupt.iteration + 1} 步继续")
-    final = await agent.resume(session, answers)
-    print(f"    stop_reason={final.stop_reason}, steps={final.steps}")
-    print(f"    最终回答：{final.answer}")
-    if target.exists():
-        print(f"    文件内容：{target.read_text(encoding='utf-8')!r}")
-    else:
-        print("    文件未创建（被拒绝）")
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 HELP_TEXT = """可用命令：
   /help    查看帮助
   /new     新建会话
@@ -344,13 +275,14 @@ def _print_event(event: AgentStreamEvent, *, debug: bool) -> bool:
 
 
 async def chat_loop(
-        agent: ReActAgent,
+        runner: AgentRunner,
         session: Session,
         *,
         debug: bool,
         hitl: bool = False,
         trace_path: Optional[Path] = None,
 ) -> None:
+    agent = runner.agent
     print("Mokoko 交互模式。输入 /help 查看命令，/exit 退出。", flush=True)
     while True:
         try:
@@ -369,11 +301,12 @@ async def chat_loop(
             print(HELP_TEXT, flush=True)
             continue
         if message == "/new":
-            session = create_agent_session(checkpointer=agent.checkpointer)
+            session = runner.create_session()
             print(f"已新建会话：{session.get_session_id()}", flush=True)
             continue
         if message == "/clear":
             session.clear_messages()
+            session.commit()   # 清空也要落盘，否则重启又回来了
             print("已清空当前会话历史。", flush=True)
             continue
 
@@ -386,7 +319,7 @@ async def chat_loop(
         if writer is not None and debug:
             print(f"\n[trace] {writer.path} (run_id={run_id})", flush=True)
         try:
-            async for event in agent.stream(message, session=session, run_id=run_id):
+            async for event in runner.stream(message, session=session, run_id=run_id):
                 if writer is not None:
                     writer.write(event)
                 if event.type == "interrupt":
@@ -413,7 +346,7 @@ async def chat_loop(
                         "answers": [answer.to_dict() for answer in answers],
                     })
                 try:
-                    result = await agent.resume(session, answers)
+                    result = await runner.resume(session, answers)
                 except Exception as exc:  # noqa: BLE001 - 恢复失败要能继续用 CLI
                     print(f"\n[恢复失败] {exc}", flush=True)
                 else:
@@ -478,9 +411,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="审批模式：写文件和命令类工具执行前先问你（隐含开放这些工具）",
     )
     parser.add_argument(
-        "--demo",
-        action="store_true",
-        help="不需要 API key，跑一次完整的审批流程演示后退出",
+        "--store",
+        default=os.getenv("MOKOKO_STORE"),
+        help="会话快照目录；给了就落盘，可用 --session 恢复",
+    )
+    parser.add_argument(
+        "--session",
+        default=os.getenv("MOKOKO_SESSION"),
+        help="要恢复的 session_id（配合 --store）",
     )
     parser.add_argument(
         "--trace",
@@ -500,9 +438,6 @@ def main(argv: Optional[list[str]] = None) -> None:
     )
 
     workspace = Path(args.workspace).expanduser().resolve()
-    if args.demo:
-        run_demo(workspace)
-        return
 
     try:
         settings = resolve_model_settings(args.model, args.base_url)
@@ -510,14 +445,21 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"启动失败：{exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
+    store = Path(args.store).expanduser().resolve() if args.store else None
     agent = build_agent(
         settings,
         workspace,
         allow_write=args.allow_write,
         hitl=args.hitl,
         max_steps=args.max_steps,
+        checkpointer=make_checkpointer(store),
     )
-    session = create_agent_session(checkpointer=agent.checkpointer)
+    runner = AgentRunner(agent)
+    try:
+        session = open_session(runner, args.session)
+    except RuntimeError as exc:
+        print(f"启动失败：{exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     print("Mokoko ReActAgent")
     print(f"  model:    {settings['model']}")
@@ -529,6 +471,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         mode += " + 审批"
     print(f"  mode:     {mode}")
     print(f"  session:  {session.get_session_id()}")
+    print(f"  store:    {store or '内存（退出即丢）'}")
+    if store is not None:
+        print(f"  恢复：  mokoko --store {store} --session {session.get_session_id()}")
     if args.hitl:
         print("  提示：写文件和命令执行会先请求你的批准（y/n/a）。", flush=True)
     elif args.allow_write:
@@ -536,7 +481,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     try:
         asyncio.run(chat_loop(
-            agent,
+            runner,
             session,
             debug=args.debug,
             hitl=args.hitl,

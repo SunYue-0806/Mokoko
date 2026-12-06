@@ -41,6 +41,7 @@ from mokoko.core.foundation.tool import (
     ToolResult,
 )
 from mokoko.core.session import Checkpointer, Session, create_agent_session
+from mokoko.core.single_agent.control import RunControl
 from mokoko.core.single_agent.interrupt import (
     INTERRUPTION_KEY,
     InterruptAnswer,
@@ -207,6 +208,7 @@ class ReActAgent:
             tool_results: List[ToolResult],
             user_input: str,
             run_id: str,
+            control: Optional[RunControl] = None,
     ) -> AgentResult:
         """从 ``first_step`` 开始跑 ReAct 循环。
 
@@ -220,6 +222,21 @@ class ReActAgent:
         usage = AgentUsage(run_id=run_id)
 
         for step in range(first_step, self.max_steps + 1):
+            if control is not None and control.cancelled:
+                session.set_messages(messages)
+                session.post_run()
+                return AgentResult(
+                    answer=last_content,
+                    messages=messages,
+                    tool_results=tool_results,
+                    steps=steps,
+                    stop_reason="cancelled",
+                    error=control.cancel_reason or "运行已取消",
+                    session_id=session.get_session_id(),
+                    session=session,
+                    run_id=run_id,
+                    usage=self._stamp_usage(usage, steps, started),
+                )
             steps = step
             try:
                 response: AssistantMessage = await self._call_model(messages, tools)
@@ -245,6 +262,29 @@ class ReActAgent:
             messages.append(response)
             session.set_messages(messages)
 
+            if control is not None and control.cancelled:
+                # 模型已经答完，但取消发生在检查点之后：仍然按"取消"收尾。
+                if response.tool_calls:
+                    for call in self._normalize_calls(response, step):
+                        messages.append(ToolMessage(
+                            content="工具调用已取消（运行被中止）",
+                            tool_call_id=call.id,
+                        ))
+                    session.set_messages(messages)
+                session.post_run()
+                return AgentResult(
+                    answer=answer_text or last_content,
+                    messages=messages,
+                    tool_results=tool_results,
+                    steps=step,
+                    stop_reason="cancelled",
+                    error=control.cancel_reason or "运行已取消",
+                    session_id=session.get_session_id(),
+                    session=session,
+                    run_id=run_id,
+                    usage=self._stamp_usage(usage, step, started),
+                )
+
             # 没有工具调用：本轮就是最终回答。
             if not response.tool_calls:
                 session.post_run()
@@ -261,6 +301,28 @@ class ReActAgent:
                 )
 
             calls = self._normalize_calls(response, step)
+            if control is not None and control.cancelled:
+                # 模型已经发起调用但还没执行：补一条"已取消"的 tool 消息，
+                # 否则历史里会留下没有回答的 tool_calls，下一轮发出去就是非法请求。
+                for call in calls:
+                    messages.append(ToolMessage(
+                        content="工具调用已取消（运行被中止）",
+                        tool_call_id=call.id,
+                    ))
+                session.set_messages(messages)
+                session.post_run()
+                return AgentResult(
+                    answer=response.content_text() or last_content,
+                    messages=messages,
+                    tool_results=tool_results,
+                    steps=step,
+                    stop_reason="cancelled",
+                    error=control.cancel_reason or "运行已取消",
+                    session_id=session.get_session_id(),
+                    session=session,
+                    run_id=run_id,
+                    usage=self._stamp_usage(usage, step, started),
+                )
             try:
                 results = await self.tool_executor.execute(calls, session=session)
             except ToolInterrupt as interrupt:
@@ -319,6 +381,7 @@ class ReActAgent:
             user_input: str,
             session: Optional[Session] = None,
             run_id: Optional[str] = None,
+            control: Optional[RunControl] = None,
     ) -> AgentResult:
         """跑一轮 ReAct；传入同一个 Session 即可多轮对话。
 
@@ -339,6 +402,7 @@ class ReActAgent:
             tool_results=[],
             user_input=str(user_input),
             run_id=run_id,
+            control=control,
         )
 
     async def resume(
@@ -346,6 +410,7 @@ class ReActAgent:
             session: Optional[Session],
             answers: Any,
             run_id: Optional[str] = None,
+            control: Optional[RunControl] = None,
     ) -> AgentResult:
         """用人工答案继续上一次被中断的运行。
 
@@ -435,6 +500,7 @@ class ReActAgent:
             tool_results=tool_results,
             user_input=state.original_query,
             run_id=run_id,
+            control=control,
         )
 
     @staticmethod
@@ -478,6 +544,7 @@ class ReActAgent:
             user_input: str,
             session: Optional[Session] = None,
             run_id: Optional[str] = None,
+            control: Optional[RunControl] = None,
     ) -> AsyncIterator[AgentStreamEvent]:
         """流式执行一轮 ReAct，逐帧产出 AgentStreamEvent。
 
@@ -507,11 +574,25 @@ class ReActAgent:
         steps = 0
 
         for step in range(1, self.max_steps + 1):
+            if control is not None and control.cancelled:
+                session.set_messages(messages)
+                session.post_run()
+                yield AgentStreamEvent(
+                    type=AgentStreamEventType.FINAL,
+                    index=steps,
+                    payload=self._final_payload(
+                        last_content, "cancelled", steps, session, tool_results,
+                        usage=self._stamp_usage(usage, steps, started),
+                        run_id=run_id,
+                    ),
+                )
+                return
             steps = step
             context_window = self.context_engine.build_window(messages, tools=tools)
             accumulator = StreamAccumulator()
             emitted_output = False
             overflow_retried = False
+            stream_cancelled = False
 
             while True:
                 try:
@@ -536,6 +617,10 @@ class ReActAgent:
                             )
                         if chunk.has_output():
                             emitted_output = True
+                        if control is not None and control.cancelled:
+                            # 长回答不必等整段输出完：chunk 粒度就能停。
+                            stream_cancelled = True
+                            break
                     break
                 except ModelError as exc:
                     # 只在还没有任何输出时尝试一次“压缩窗口后重试”。
@@ -567,12 +652,53 @@ class ReActAgent:
                     )
                     return
 
+            if stream_cancelled:
+                partial = accumulator.message().content_text()
+                session.set_messages(messages)   # 半截回答不回写历史
+                session.post_run()
+                payload = self._final_payload(
+                    partial or last_content, "cancelled", step, session,
+                    tool_results,
+                    usage=self._stamp_usage(usage, step, started),
+                    run_id=run_id,
+                )
+                payload["error"] = control.cancel_reason or "运行已取消"
+                yield AgentStreamEvent(
+                    type=AgentStreamEventType.FINAL,
+                    index=step,
+                    payload=payload,
+                )
+                return
+
             response = accumulator.message()
             usage.add_model_call(response)
             answer_text = response.content_text()
             last_content = answer_text or last_content
             messages.append(response)
             session.set_messages(messages)
+
+            if control is not None and control.cancelled:
+                if response.tool_calls:
+                    for call in self._normalize_calls(response, step):
+                        messages.append(ToolMessage(
+                            content="工具调用已取消（运行被中止）",
+                            tool_call_id=call.id,
+                        ))
+                    session.set_messages(messages)
+                session.post_run()
+                payload = self._final_payload(
+                    answer_text or last_content, "cancelled", step, session,
+                    tool_results,
+                    usage=self._stamp_usage(usage, step, started),
+                    run_id=run_id,
+                )
+                payload["error"] = control.cancel_reason or "运行已取消"
+                yield AgentStreamEvent(
+                    type=AgentStreamEventType.FINAL,
+                    index=step,
+                    payload=payload,
+                )
+                return
 
             if not response.tool_calls:
                 session.post_run()
@@ -594,6 +720,26 @@ class ReActAgent:
                     index=step,
                     payload=call.to_dict(),
                 )
+
+            if control is not None and control.cancelled:
+                for call in calls:
+                    messages.append(ToolMessage(
+                        content="工具调用已取消（运行被中止）",
+                        tool_call_id=call.id,
+                    ))
+                session.set_messages(messages)
+                session.post_run()
+                yield AgentStreamEvent(
+                    type=AgentStreamEventType.FINAL,
+                    index=step,
+                    payload=self._final_payload(
+                        response.content_text() or last_content,
+                        "cancelled", step, session, tool_results,
+                        usage=self._stamp_usage(usage, step, started),
+                        run_id=run_id,
+                    ),
+                )
+                return
 
             try:
                 results = await self.tool_executor.execute(calls, session=session)

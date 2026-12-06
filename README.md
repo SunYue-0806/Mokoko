@@ -10,6 +10,7 @@ src/mokoko/
 ├── core/foundation/llm/      消息、模型抽象、OpenAI 兼容客户端
 ├── core/context_engine/      窗口、处理器、压缩、offload、用量
 ├── core/session/             多轮消息、状态、checkpointer
+├── core/runner/              AgentRunner：会话管理、同会话串行、取消
 ├── core/single_agent/        ReActAgent + 流式事件 + 中断恢复 + trace
 ├── harness/security/permission/  权限策略、审批、权限 Hook
 └── harness/tools/            文件、命令行、web 工具
@@ -49,11 +50,13 @@ examples/                     可运行示例
 # 审批模式：写文件和命令执行前先问你（y / n / a，a 表示以后都允许）
 .venv/bin/mokoko --hitl
 
-# 不需要 API key，跑一次完整的审批流程演示后退出
-.venv/bin/mokoko --demo --workspace /tmp/mokoko-demo
-
 # 指定工作目录 / 模型 / 步数
 .venv/bin/mokoko --workspace ~/repo --model deepseek-chat --max-steps 12
+
+# 会话落盘（退出后还能接着聊）
+.venv/bin/mokoko --store .mokoko/sessions
+# 恢复指定会话
+.venv/bin/mokoko --store .mokoko/sessions --session <session_id>
 ```
 
 启动时会创建 `ReActAgent` 和 Session，进入交互模式：
@@ -194,12 +197,6 @@ if result.stop_reason == "interrupted":
 
 `interrupt_on_ask` 默认 `False`，旧行为（ASK 直接拒绝）保持不变。
 
-最快的触发方式（脚本化模型，不需要 API key）：
-
-```bash
-.venv/bin/mokoko --demo --workspace /tmp/mokoko-demo
-```
-
 跨进程演示（进程 A 中断退出，进程 B 恢复）：
 
 ```bash
@@ -209,16 +206,22 @@ if result.stop_reason == "interrupted":
 
 环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`。
 
-会话持久化：
+会话持久化（`Session` 是纯 JSON 状态，`Checkpointer` 决定存哪）：
 
 ```python
-from mokoko.core.session import InMemoryCheckpointer
+from mokoko.core.session import InMemoryCheckpointer, JsonFileCheckpointer
 
-checkpointer = InMemoryCheckpointer()
+checkpointer = JsonFileCheckpointer(".mokoko/sessions")
 agent = ReActAgent(model, registry, checkpointer=checkpointer)
 result = asyncio.run(agent.run("第一轮"))
-session = checkpointer.load(result.session_id)   # 从快照继续
+session = checkpointer.load(result.session_id)   # 换进程也能恢复
 ```
+
+| Checkpointer | 生命周期 | 用途 |
+| --- | --- | --- |
+| `NoopCheckpointer` | 不保存 | 测试 |
+| `InMemoryCheckpointer` | 进程内 | CLI 默认，退出即丢 |
+| `JsonFileCheckpointer(dir)` | 落盘（一会话一文件） | `--store dir` / 跨进程恢复 |
 
 上下文溢出时会自动压缩窗口并重试一次；Session 消息和 state 会随 checkpointer 保存（Context 池状态需要显式调用 `save_contexts()`）。
 
@@ -260,9 +263,32 @@ with JsonlTraceWriter("trace.jsonl", run_id="r1") as writer:
         writer.write(event)
 ```
 
+## Runner
+
+`AgentRunner` 把「建会话 → 跑 Agent → 落盘」收成一个对象，并处理两个使用侧问题：
+
+```python
+from mokoko.core.runner import AgentRunner, SessionBusyError
+
+runner = AgentRunner(agent)              # 复用 agent.checkpointer
+session = runner.create_session()        # 或 runner.load_session("s1")
+
+result = await runner.run("第一轮", session=session)
+async for event in runner.stream("第二轮", session=session):
+    ...
+
+runner.cancel(session.get_session_id())   # 协作式取消
+```
+
+- 同一个 Session 的并发调用默认串行；`wait=False` 时立刻抛 `SessionBusyError`；
+- 不同 Session 之间真并发；
+- `cancel()` 不硬杀协程：Agent 在每步开始前、执行工具前检查标志，返回
+  `stop_reason="cancelled"`，并给没执行的工具补一条「已取消」的 `ToolMessage`，
+  保证历史自洽、下一轮能直接继续。
+
 ## 测试
 
-目前 155 个测试，使用标准库 `unittest`，不额外依赖 pytest：
+目前 169 个测试，使用标准库 `unittest`，不额外依赖 pytest：
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
